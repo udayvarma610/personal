@@ -449,23 +449,53 @@ const EMAIL_TO="udayvarma610@gmail.com";
 const EMAIL_ENDPOINT="https://formsubmit.co/ajax/"+EMAIL_TO;
 let dodges=0,shown=false,taps=0,yesClicks=0,last=0,floating=false;
 let lastSentYes=0,lastSentNo=0;
-function sendReport(reason){
-  if(yesClicks===0&&taps===0)return;
-  if(yesClicks===lastSentYes&&taps===lastSentNo)return;
-  lastSentYes=yesClicks;lastSentNo=taps;
-  const isYes=reason==="yes";
-  const fd=new FormData();
-  fd.append("_subject",isYes
-    ? `${HER} clicked YES! (Yes: ${yesClicks}, Real No: ${taps})`
-    : `${HER} left page (Yes: ${yesClicks}, Real No: ${taps})`);
-  fd.append("_captcha","false");
-  fd.append("_template","table");
-  fd.append("Trigger",isYes?"Clicked YES button":"Left / closed the page");
-  fd.append("Yes button clicks",String(yesClicks));
-  fd.append("Real No button clicks",String(taps));
-  fd.append("Runaway No dodges",String(dodges));
-  fd.append("Time",new Date().toLocaleString());
-  if(!isYes&&navigator.sendBeacon&&navigator.sendBeacon(EMAIL_ENDPOINT,fd))return;
+// ---- visit tracking: opens (incl. private windows), place (state / city), time on page ----
+const NS="uday-sneha-x7k29q",AB="https://abacus.jasoncameron.dev/";
+let NOTRACK=false,seenBefore=false,geo=null;
+try{
+  const q=new URLSearchParams(location.search).get("me");   // open the link once with ?me=1 to keep your own visits out of the numbers (?me=0 undoes it)
+  if(q==="1")localStorage.setItem("_me","1");
+  if(q==="0")localStorage.removeItem("_me");
+  NOTRACK=localStorage.getItem("_me")==="1";
+  seenBefore=localStorage.getItem("_seen")==="1";localStorage.setItem("_seen","1");
+}catch(e){}
+const tot={opens:null,loc:null,yes:null,realno:null};
+const slug=s=>String(s||"unknown").toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,30)||"unknown";
+async function countCall(kind,key){
+  if(NOTRACK||!key)return null;
+  try{
+    const c=new AbortController(),t=setTimeout(()=>c.abort(),4000);
+    const r=await fetch(AB+kind+"/"+NS+"/"+key,{signal:c.signal});clearTimeout(t);
+    const d=await r.json();return typeof d.value==="number"?d.value:null;
+  }catch(e){return null}
+}
+const countHit=k=>countCall("hit",k),countGet=k=>countCall("get",k);
+async function lookUp(){   // approximate place from the connection (city and state only; the IP address is not stored or emailed)
+  const tries=[
+    ["https://ipwho.is/",d=>d&&d.success!==false?{city:d.city,state:d.region,country:d.country,cc:d.country_code}:null],
+    ["https://get.geojs.io/v1/ip/geo.json",d=>d?{city:d.city,state:d.region,country:d.country,cc:d.country_code}:null],
+    ["https://ipapi.co/json/",d=>d&&!d.error?{city:d.city,state:d.region,country:d.country_name,cc:d.country_code}:null]
+  ];
+  for(const [u,f] of tries){
+    try{
+      const c=new AbortController(),t=setTimeout(()=>c.abort(),3500);
+      const r=await fetch(u,{signal:c.signal});clearTimeout(t);
+      const p=f(await r.json());
+      if(p&&(p.city||p.state))return p;
+    }catch(e){}
+  }
+  return null;
+}
+let activeMs=0,visibleSince=document.visibilityState==="visible"?Date.now():0;
+document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState==="hidden"){if(visibleSince){activeMs+=Date.now()-visibleSince;visibleSince=0}}
+  else if(!visibleSince)visibleSince=Date.now();
+});
+const activeSecs=()=>Math.round((activeMs+(visibleSince?Date.now()-visibleSince:0))/1000);
+const dur=s=>s<60?s+"s":Math.floor(s/60)+"m "+String(s%60).padStart(2,"0")+"s";
+const where=()=>geo?([geo.city,geo.state].filter(Boolean).join(", ")||"Unknown")+(geo.cc&&geo.cc!=="IN"?" ("+(geo.country||geo.cc)+")":""):"Location unknown";
+function sendMail(fd,beacon){
+  if(beacon&&navigator.sendBeacon&&navigator.sendBeacon(EMAIL_ENDPOINT,fd))return;
   try{
     fetch(EMAIL_ENDPOINT,{method:"POST",body:fd,headers:{Accept:"application/json"},keepalive:true})
       .catch(()=>{if(navigator.sendBeacon)navigator.sendBeacon(EMAIL_ENDPOINT,fd)});
@@ -473,12 +503,56 @@ function sendReport(reason){
     if(navigator.sendBeacon)navigator.sendBeacon(EMAIL_ENDPOINT,fd);
   }
 }
-function notify(evt){
-  if(evt==="yes")sendReport("yes");
+let sentLeaves=0,lastLeaveSecs=-99,lastLeaveYes=-1,lastLeaveNo=-1;
+function report(reason){   // reason: "open" | "yes" | "leave"
+  if(NOTRACK)return;
+  const secs=activeSecs();
+  if(reason==="leave"){   // a short summary each time she leaves or switches away, never a flood
+    if(secs<2||sentLeaves>=5)return;
+    if(yesClicks===lastLeaveYes&&taps===lastLeaveNo&&secs-lastLeaveSecs<20)return;
+    sentLeaves++;lastLeaveSecs=secs;lastLeaveYes=yesClicks;lastLeaveNo=taps;
+  }
+  const w=where(),n=v=>v==null?"n/a":String(v);
+  const subject=reason==="open"
+    ? `${HER} opened the website · visit #${n(tot.opens)} · ${w}`
+    : reason==="yes"
+    ? `${HER} clicked YES! (Yes: ${yesClicks}, Real No: ${taps}) · ${w}`
+    : `${HER} left after ${dur(secs)} (Yes: ${yesClicks}, Real No: ${taps}) · ${w}`;
+  const fd=new FormData();
+  fd.append("_subject",subject);
+  fd.append("_captcha","false");
+  fd.append("_template","table");
+  fd.append("Trigger",reason==="open"?"Website opened":reason==="yes"?"Clicked YES button":"Left / switched away from the page");
+  fd.append("Opened from (city, state)",w);
+  fd.append("Times opened from this place (all visits)",n(tot.loc));
+  fd.append("Total website opens (all visits)",n(tot.opens));
+  fd.append("Time spent on page (this visit)",dur(secs));
+  fd.append("Yes button clicks",String(yesClicks));
+  fd.append("Real No button clicks",String(taps));
+  fd.append("Runaway No dodges",String(dodges));
+  fd.append("Total Yes clicks (all visits)",n(tot.yes));
+  fd.append("Total Real No clicks (all visits)",n(tot.realno));
+  fd.append("Device",(/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)?"Mobile":"Desktop")+" · "+innerWidth+"x"+innerHeight);
+  fd.append("Opened before in this browser",seenBefore?"Yes (returning)":"No (first time, or a private window)");
+  fd.append("Time",new Date().toLocaleString());
+  sendMail(fd,reason==="leave");
 }
-addEventListener("pagehide",()=>sendReport("leave"));
-document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")sendReport("leave")});
-notify("opened");
+function notify(evt){
+  if(evt==="yes")countHit("yes").then(v=>{if(v!=null)tot.yes=v;report("yes")});
+  else if(evt==="real-no-tap")countHit("realno").then(v=>{if(v!=null)tot.realno=v});
+}
+addEventListener("pagehide",()=>report("leave"));
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")report("leave")});
+(async function trackOpen(){
+  if(NOTRACK)return;
+  geo=await Promise.race([lookUp(),new Promise(r=>setTimeout(()=>r(null),6000))]);
+  const k=geo&&(geo.city||geo.state)?"loc-"+slug(geo.state)+"-"+slug(geo.city):null;
+  const [o,l,y,n]=await Promise.all([countHit("opens"),countHit(k),countGet("yes"),countGet("realno")]);
+  tot.opens=o;tot.loc=l;
+  if(tot.yes==null)tot.yes=y==null?0:y;
+  if(tot.realno==null)tot.realno=n==null?0:n;
+  report("open");
+})();
 
 
 // ask section
